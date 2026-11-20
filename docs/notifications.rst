@@ -17,16 +17,6 @@ Overview
   is routed to by a matcher. There are multiple types of target, mail-based
   (Sendmail and SMTP) and Gotify.
 
-Notification events are not sent by the process that emits them. They are put
-into a queue and sent by the ``proxmox-backup`` service within a few seconds.
-Errors while sending, for example an unreachable mail server, are therefore
-logged to the system journal of that service, see
-``journalctl -u proxmox-backup``, not to the task log of the job that emitted
-the event. Test notifications sent from the GUI are the exception, they are
-sent directly, so that the result can be shown. If the service is interrupted
-while sending a notification, it sends the notification again after it has been
-restarted.
-
 Global notification settings can be configured in the GUI under *Configuration →
 Notifications*. The configuration is stored in :ref:`notifications.cfg` and
 :ref:`notifications_priv.cfg` - the latter contains sensitive configuration
@@ -446,6 +436,49 @@ Metadata field       Description
 
 .. NOTE:: The daily task checking for any available system updates only sends
    notifications if the node has an active subscription.
+
+.. _notification_queue:
+
+Notification Queue
+------------------
+
+Notification events are not sent directly by the process that emits them.
+Instead, they are put into a local queue and sent by the ``proxmox-backup``
+service within a few seconds. Errors while sending, for example an unreachable
+mail server, are therefore logged to the system journal of that service, not to
+the task log of the job that emitted the event. Test notifications sent from the
+GUI are the exception: these are sent directly, so that the result can be shown.
+
+Logs for the ``proxmox-backup`` service can be viewed in the GUI under
+*Administration → Services*, by selecting the ``proxmox-backup`` service and
+clicking the *Service System Log* button. Alternatively, run
+``journalctl -u proxmox-backup``.
+
+If the service is shut down gracefully while sending a notification (e.g. due to
+a ``systemctl stop proxmox-backup``), the service attempts to finish sending
+before shutting down. If the service is stopped irregularly, e.g. due to a crash
+or being killed, it sends the notification again after it has been restarted.
+There can be up to 2 retries after the initial attempt, after which the
+notification is dropped. Targets that have already been notified during a prior
+attempt may be notified again. The retries only cover interruptions of the
+service. Failed deliveries to individual targets, for example due to an
+unreachable email server, are not retried.
+
+The local notification queue is located at
+``/var/lib/proxmox-backup/notifications/queue``, with each queued notification
+being a file in this directory. Notification files follow the naming scheme
+``notification-<uuid>`` with an optional appended attempt counter, for instance
+``notification-46516f7e-7eb7-43e7-b776-6048f144a6fe`` for a freshly queued
+notification or ``notification-46516f7e-7eb7-43e7-b776-6048f144a6fe.attempt-1``
+for a notification that is either currently being handled or was interrupted
+during the first attempt.
+
+Generally, this directory should be empty if all queued notifications have been
+sent. Notification files with a ``.broken`` suffix indicate that the file could
+not be successfully handled by the ``proxmox-backup`` service, either due to
+invalid contents or other unexpected properties. The service appends the suffix
+to allow further investigation by the administrator. It is safe to remove
+``.broken`` files at any moment.
 
 System Mail Forwarding
 ----------------------
