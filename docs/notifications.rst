@@ -443,11 +443,12 @@ Notification Queue
 ------------------
 
 Notification events are not sent directly by the process that emits them.
-Instead, they are put into a local queue and sent by the ``proxmox-backup``
-service within a few seconds. Errors while sending, for example an unreachable
-mail server, are therefore logged to the system journal of that service, not to
-the task log of the job that emitted the event. Test notifications sent from the
-GUI are the exception: these are sent directly, so that the result can be shown.
+Instead, they are put into a local queue. The ``proxmox-backup`` service
+normally checks the queue every five seconds and sends all queued notifications
+one after another. Errors while sending, for example an unreachable mail server,
+are therefore logged to the system journal of that service, not to the task log
+of the job that emitted the event. Test notifications sent via the GUI or CLI
+are the exception: these are sent directly, so that the result can be shown.
 
 Logs for the ``proxmox-backup`` service can be viewed in the GUI under
 *Administration → Services*, by selecting the ``proxmox-backup`` service and
@@ -460,9 +461,11 @@ before shutting down. If the service is stopped irregularly, e.g. due to a crash
 or being killed, it sends the notification again after it has been restarted.
 There can be up to 2 retries after the initial attempt, after which the
 notification is dropped. Targets that have already been notified during a prior
-attempt may be notified again. The retries only cover interruptions of the
-service. Failed deliveries to individual targets, for example due to an
-unreachable email server, are not retried.
+attempt may be notified again. This retry limit applies to interrupted attempts.
+If the service cannot read its notification configuration, notifications stay
+queued and are retried later without counting toward the limit. Failed
+deliveries to individual targets, for example due to an unreachable email
+server, are not retried.
 
 The local notification queue is located at
 ``/var/lib/proxmox-backup/notifications/queue``, with each queued notification
