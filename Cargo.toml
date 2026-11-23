@@ -53,10 +53,10 @@ path = "src/lib.rs"
 
 [workspace.dependencies]
 # proxmox workspace
-proxmox-access-log = { version = "0.1", features = [ "api" ] }
+proxmox-access-log = { version = "0.1.1", features = [ "api" ] }
 proxmox-apt = { version = "1.0", features = [ "cache" ] }
 proxmox-apt-api-types = "3.0"
-proxmox-apt-history = { version = "0.1", features = [ "api" ] }
+proxmox-apt-history = { version = "0.1.2", features = [ "api" ] }
 proxmox-async = "0.5"
 proxmox-auth-api = "1.0.5"
 proxmox-base64 = "1"
