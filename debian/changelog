@@ -1,3 +1,70 @@
+rust-proxmox-backup (4.2.15-1) trixie; urgency=medium
+
+  * access log:
+    - match partial user and API token IDs case-insensitively in the user
+      filter (exact match still compares the full ID).
+    - add clear buttons to the method and status filters, and make the full
+      cell clickable for short values (such as '-') in the statistics.
+    - report a gap when a compressed log file is too large to inspect,
+      instead of skipping it and showing the log as complete.
+
+  * updates: pending changelogs:
+    - show that no changelog is available for packages from repositories
+      without a changelog URL (such as most third-party repos), instead of
+      reporting them as missing or failed in the daily prefetch. This also
+      avoids falling back to slow per-package lookups that could hit the
+      request timeout when many updates are pending.
+    - keep cached changelogs when looking up changelog URLs fails (for
+      example on timeout), and show APT's error message for general failures
+      like a broken sources list.
+
+  * update history:
+    - distinguish running transactions from interrupted ones instead of
+      leaving both open, and poll every five seconds while a transaction
+      runs so completion appears automatically.
+    - return a server error instead of a client error when reading APT logs
+      fails, and limit concurrent log reads to four to cap memory use (up to
+      128 MiB per request).
+
+  * ui:
+    - add buttons to copy pending updates and a transaction's package
+      changes as plain text, for example for support requests.
+    - package changelog: grey out From/To versions that cannot form a valid
+      range, instead of showing an empty range.
+
+  * notifications:
+    - refuse symlinks when setting up the queue directory or migrating old
+      spool files, and verify that the queue belongs to root. This prevents
+      the backup user from redirecting permission changes or file moves.
+      Also avoid overwriting existing queued notifications during spool
+      migration.
+    - api: return HTTP 404 when testing an unknown target or matcher name,
+      and HTTP 500 on delivery failures, instead of HTTP 400.
+
+  * api: access:
+    - refuse deleting 'root@pam', which previously wiped its TFA settings and
+      API tokens and recreated an enabled account without TFA on the next
+      config load.
+    - restrict modifying 'root@pam', its API tokens, and its TFA entries to
+      'root@pam' itself (excluding API tokens).
+    - reject API tokens from modifying TFA settings, and only skip password
+      confirmation for 'root@pam' itself rather than its tokens.
+
+  * client: fail the backup with an error if creating a pxar archive panics,
+    instead of waiting forever.
+
+  * pxar mount: only print the libfuse trace of every request with the
+    --verbose option.
+
+  * docs:
+    - notifications: expand the queue documentation with details on polling,
+      retries, where to find logs, queue file names and '.broken' files.
+    - installer: update the management VLAN interface name to
+      '<interface>.<tag>', falling back to 'vlan<tag>' when longer than 15
+      characters.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 01 Dec 2026 03:16:47 +0100
+
 rust-proxmox-backup (4.2.14-1) trixie; urgency=medium
 
   * notifications: send all notifications through the notification queue,
