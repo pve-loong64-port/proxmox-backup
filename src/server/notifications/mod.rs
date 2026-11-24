@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Error, bail, format_err};
 use const_format::concatcp;
-use nix::fcntl::OFlag;
+use nix::fcntl::{OFlag, RenameFlags};
 use nix::sys::stat::Mode;
 use nix::unistd::{Gid, Uid};
 
@@ -184,42 +184,100 @@ async fn migrate_leftover_notifications_loop() {
 /// /var/lib/proxmox-backup/notifications to the new queue
 /// at /var/lib/proxmox-backup/notifications/queue
 fn migrate_leftover_notifications() -> Result<(), Error> {
-    let read_dir = std::fs::read_dir(NOTIFICATION_BASE_DIR)?;
+    migrate_leftover_notifications_in(
+        Path::new(NOTIFICATION_BASE_DIR),
+        proxmox_product_config::get_priv_user().uid,
+    )
+}
 
-    for entry in read_dir.flatten() {
-        if let Some((name, ext)) = entry.file_name().to_string_lossy().split_once(".") {
-            if ext != "json" {
-                continue;
+fn migrate_leftover_notifications_in(
+    base_dir_path: &Path,
+    expected_queue_uid: Uid,
+) -> Result<(), Error> {
+    // Open the spool directory and the queue subdirectory without following symlinks, as both
+    // reside in backup-owned parent directories.
+    let mut base_dir = nix::dir::Dir::open(base_dir_path, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| format_err!("unable to open {} - {err}", base_dir_path.display()))?;
+
+    let queue_dir_path = base_dir_path.join(QUEUE_DIR_NAME);
+    let queue_dir =
+        proxmox_sys::fd::openat(&base_dir, QUEUE_DIR_NAME, DIR_OPEN_FLAGS, Mode::empty())
+            .map_err(|err| format_err!("unable to open {} - {err}", queue_dir_path.display()))?;
+
+    let queue_stat = nix::sys::stat::fstat(queue_dir.as_raw_fd())?;
+    if queue_stat.st_uid != expected_queue_uid.as_raw() {
+        bail!(
+            "refusing to migrate notifications into {}: unexpected owner uid {}",
+            queue_dir_path.display(),
+            queue_stat.st_uid,
+        );
+    }
+
+    let base_fd = base_dir.as_raw_fd();
+    let queue_fd = queue_dir.as_raw_fd();
+    let mut migrated = false;
+
+    for entry in base_dir.iter().flatten() {
+        let Ok(file_name) = entry.file_name().to_str() else {
+            continue;
+        };
+
+        let Some((name, ext)) = file_name.split_once('.') else {
+            continue;
+        };
+
+        if ext != "json" {
+            continue;
+        }
+
+        let Ok(uuid) = Uuid::parse_str(name) else {
+            continue;
+        };
+
+        let target_name = format!("notification-{uuid}");
+
+        // The file is not read here, as the backup user owns the spool directory and could have
+        // put a symlink or a FIFO there. The queue worker opens queued files safely and sets aside
+        // those that are not valid notifications.
+        //
+        // Use renameat2 with RENAME_NOREPLACE on the open directory descriptors to stay atomic,
+        // avoid following symlinks in intermediate directories, and never overwrite an existing
+        // queued notification.
+        match nix::fcntl::renameat2(
+            Some(base_fd),
+            entry.file_name(),
+            Some(queue_fd),
+            target_name.as_str(),
+            RenameFlags::RENAME_NOREPLACE,
+        ) {
+            Ok(()) => {
+                migrated = true;
+                log::info!("moved notification {uuid} to new notification queue");
             }
+            Err(err) => {
+                log::error!(
+                    "failed to migrate notification at '{p}' to new queue: {err:#}",
+                    p = base_dir_path.join(file_name).display()
+                );
+            }
+        }
+    }
 
-            if let Ok(uuid) = Uuid::parse_str(name) {
-                let path = entry.path();
-
-                if let Err(err) = migrate_single_notification(&path, &uuid) {
-                    log::error!(
-                        "failed to migrate notification at '{p}' to new queue: {err:#}",
-                        p = path.display()
+    if migrated {
+        for (fd, dir_path) in [
+            (queue_fd, queue_dir_path.as_path()),
+            (base_fd, base_dir_path),
+        ] {
+            if let Err(err) = nix::unistd::fsync(fd) {
+                if err != nix::errno::Errno::EINVAL {
+                    log::warn!(
+                        "failed to fsync {} after migrating notifications: {err}",
+                        dir_path.display()
                     );
                 }
             }
         }
     }
-
-    Ok(())
-}
-
-fn migrate_single_notification(path: &Path, uuid: &Uuid) -> Result<(), Error> {
-    // The file is not read here, as the backup user owns the spool directory and could have put a
-    // symlink or a FIFO there. The queue worker opens queued files safely and sets aside those
-    // that are not valid notifications.
-    //
-    // Use a manual rename instead of resubmitting to ensure atomicity.
-    std::fs::rename(
-        path,
-        Path::new(QUEUE_DIR).join(format!("notification-{uuid}")),
-    )?;
-
-    log::info!("moved notification {uuid} to new notification queue");
 
     Ok(())
 }
@@ -785,6 +843,74 @@ mod tests {
         assert_eq!(
             std::fs::symlink_metadata(&outside).unwrap().mode() & 0o7777,
             0o700
+        );
+    }
+
+    #[test]
+    fn migrate_leftover_notifications_moves_only_new_uuid_json_files() {
+        let root = TestDir::new("migrate_normal");
+        let base = root.path().join("notifications");
+        let queue = base.join(QUEUE_DIR_NAME);
+        let uid = Uid::effective();
+        let gid = Gid::effective();
+        ensure_notification_dirs(&base, uid, uid, gid).unwrap();
+
+        let id1 = Uuid::generate();
+        let id2 = Uuid::generate();
+        std::fs::write(base.join(format!("{id1}.json")), b"old-spool-1").unwrap();
+        std::fs::write(base.join(format!("{id2}.json")), b"spoofed").unwrap();
+        std::fs::write(base.join(format!("{id1}.json.tmp_123456")), b"partial").unwrap();
+        std::fs::write(base.join("not-a-uuid.json"), b"ignored").unwrap();
+
+        // Pre-existing queued entry for id2 must not be overwritten.
+        let existing_dst = queue.join(format!("notification-{id2}"));
+        std::fs::write(&existing_dst, b"root-queued").unwrap();
+
+        migrate_leftover_notifications_in(&base, uid).unwrap();
+
+        assert!(!base.join(format!("{id1}.json")).exists());
+        assert_eq!(
+            std::fs::read(queue.join(format!("notification-{id1}"))).unwrap(),
+            b"old-spool-1"
+        );
+        assert_eq!(std::fs::read(&existing_dst).unwrap(), b"root-queued");
+        assert!(base.join(format!("{id2}.json")).exists());
+        assert!(base.join(format!("{id1}.json.tmp_123456")).exists());
+        assert!(base.join("not-a-uuid.json").exists());
+    }
+
+    #[test]
+    fn migrate_leftover_notifications_rejects_symlinks_and_wrong_owner() {
+        let root = TestDir::new("migrate_rejects_unsafe");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let uid = Uid::effective();
+        let id = Uuid::generate();
+
+        // Symlinked queue subdirectory must not be followed.
+        let base = root.path().join("notifications");
+        std::fs::create_dir(&base).unwrap();
+        symlink(&outside, base.join(QUEUE_DIR_NAME)).unwrap();
+        std::fs::write(base.join(format!("{id}.json")), b"payload").unwrap();
+        assert!(migrate_leftover_notifications_in(&base, uid).is_err());
+        assert!(!outside.join(format!("notification-{id}")).exists());
+        assert!(base.join(format!("{id}.json")).exists());
+
+        // Symlinked base directory must not be followed.
+        let base_link = root.path().join("notifications-link");
+        symlink(&base, &base_link).unwrap();
+        assert!(migrate_leftover_notifications_in(&base_link, uid).is_err());
+
+        // Real queue directory owned by an unexpected UID must be refused.
+        std::fs::remove_file(base.join(QUEUE_DIR_NAME)).unwrap();
+        std::fs::create_dir(base.join(QUEUE_DIR_NAME)).unwrap();
+        let wrong_uid = Uid::from_raw(uid.as_raw().wrapping_add(1));
+        assert!(migrate_leftover_notifications_in(&base, wrong_uid).is_err());
+        assert!(
+            !base
+                .join(QUEUE_DIR_NAME)
+                .join(format!("notification-{id}"))
+                .exists()
         );
     }
 }
