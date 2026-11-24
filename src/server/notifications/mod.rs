@@ -1,11 +1,11 @@
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Error, bail, format_err};
 use const_format::concatcp;
+use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
 use nix::unistd::{Gid, Uid};
 
@@ -13,7 +13,6 @@ use proxmox_notify::context::pbs::PBSContext;
 use proxmox_notify::queue::{QueueConsumer, QueueSubmitter, QueueWorker};
 use proxmox_notify::{Context, EmailRecipient, Notification, Recipient, Severity};
 use proxmox_schema::ApiType;
-use proxmox_sys::fs::{CreateOptions, create_path};
 use proxmox_uuid::Uuid;
 
 use crate::tape::TapeNotificationMode;
@@ -24,7 +23,13 @@ use pbs_api_types::{
 
 const NOTIFICATION_BASE_DIR: &str =
     concatcp!(pbs_buildcfg::PROXMOX_BACKUP_STATE_DIR, "/notifications");
-const QUEUE_DIR: &str = concatcp!(NOTIFICATION_BASE_DIR, "/queue");
+const QUEUE_DIR_NAME: &str = "queue";
+const QUEUE_DIR: &str = concatcp!(NOTIFICATION_BASE_DIR, "/", QUEUE_DIR_NAME);
+
+const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
 
 mod template_data;
 
@@ -45,52 +50,98 @@ pub fn context() -> &'static Context {
 /// Creates directories used for queuing notifications.
 pub fn create_notification_dirs() -> Result<(), Error> {
     let backup_user = proxmox_product_config::get_api_user();
-    let opts = CreateOptions::new()
-        .owner(backup_user.uid)
-        .group(backup_user.gid);
+    let priv_user = proxmox_product_config::get_priv_user();
 
-    create_path(NOTIFICATION_BASE_DIR, None, Some(opts))?;
-
-    ensure_queue_dir(proxmox_product_config::get_priv_user().uid, backup_user.gid)
+    ensure_notification_dirs(
+        Path::new(NOTIFICATION_BASE_DIR),
+        priv_user.uid,
+        backup_user.uid,
+        backup_user.gid,
+    )
 }
 
-/// Make sure that the queue directory exists, is owned by `uid` and `gid` and has mode 3770.
+/// Ensure the notification base directory and its queue subdirectory exist with the expected
+/// ownership and mode.
 ///
-/// The queue is writable by anybody in the 'backup' group, the sticky bit keeps them from removing
-/// or replacing each other's notifications. As the parent directory belongs to the backup user,
-/// the queue directory is opened without following symlinks and fixed through that handle.
-fn ensure_queue_dir(uid: Uid, gid: Gid) -> Result<(), Error> {
-    const QUEUE_DIR_MODE: u32 = 0o3770;
-
-    let created = match nix::unistd::mkdir(QUEUE_DIR, Mode::from_bits_truncate(0o700)) {
+/// The queue is writable by anybody in the `backup` group, and the sticky bit keeps them from
+/// removing or replacing each other's notifications. Both the state directory and the notification
+/// base directory belong to the backup user, so each directory is opened without following
+/// symlinks and modified through that handle.
+fn ensure_notification_dirs(
+    base_dir_path: &Path,
+    priv_uid: Uid,
+    backup_uid: Uid,
+    backup_gid: Gid,
+) -> Result<(), Error> {
+    let base_created = match nix::unistd::mkdir(base_dir_path, Mode::from_bits_truncate(0o755)) {
         Ok(()) => true,
         Err(nix::errno::Errno::EEXIST) => false,
-        Err(err) => bail!("unable to create {QUEUE_DIR} - {err}"),
+        Err(err) => bail!("unable to create {} - {err}", base_dir_path.display()),
     };
 
-    let dir = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(QUEUE_DIR)
-        .map_err(|err| format_err!("unable to open {QUEUE_DIR} - {err}"))?;
-    let metadata = dir.metadata()?;
+    let base_dir = proxmox_sys::fd::open(base_dir_path, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| format_err!("unable to open {} - {err}", base_dir_path.display()))?;
 
-    let wrong_owner = metadata.uid() != uid.as_raw() || metadata.gid() != gid.as_raw();
-    let wrong_mode = metadata.mode() & 0o7777 != QUEUE_DIR_MODE;
+    if base_created {
+        nix::unistd::fchown(base_dir.as_raw_fd(), Some(backup_uid), Some(backup_gid)).map_err(
+            |err| format_err!("unable to set owner of {} - {err}", base_dir_path.display()),
+        )?;
+    }
+
+    ensure_queue_dir(
+        &base_dir,
+        &base_dir_path.join(QUEUE_DIR_NAME),
+        priv_uid,
+        backup_gid,
+    )
+}
+
+fn ensure_queue_dir(
+    base_dir: &OwnedFd,
+    queue_dir_path: &Path,
+    uid: Uid,
+    gid: Gid,
+) -> Result<(), Error> {
+    const QUEUE_DIR_MODE: u32 = 0o3770;
+
+    let created = match nix::sys::stat::mkdirat(
+        Some(base_dir.as_raw_fd()),
+        QUEUE_DIR_NAME,
+        Mode::from_bits_truncate(0o700),
+    ) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EEXIST) => false,
+        Err(err) => bail!("unable to create {} - {err}", queue_dir_path.display()),
+    };
+
+    let dir = proxmox_sys::fd::openat(base_dir, QUEUE_DIR_NAME, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| format_err!("unable to open {} - {err}", queue_dir_path.display()))?;
+    let stat = nix::sys::stat::fstat(dir.as_raw_fd())?;
+
+    let wrong_owner = stat.st_uid != uid.as_raw() || stat.st_gid != gid.as_raw();
+    let wrong_mode = (stat.st_mode & 0o7777) != QUEUE_DIR_MODE;
 
     if !created && (wrong_owner || wrong_mode) {
-        log::warn!("fixing unexpected owner or mode of {QUEUE_DIR}");
+        log::warn!(
+            "fixing unexpected owner or mode of {}",
+            queue_dir_path.display()
+        );
     }
 
     if wrong_owner {
-        nix::unistd::fchown(dir.as_raw_fd(), Some(uid), Some(gid))
-            .map_err(|err| format_err!("unable to set owner of {QUEUE_DIR} - {err}"))?;
+        nix::unistd::fchown(dir.as_raw_fd(), Some(uid), Some(gid)).map_err(|err| {
+            format_err!(
+                "unable to set owner of {} - {err}",
+                queue_dir_path.display()
+            )
+        })?;
     }
 
     // Set the mode after the owner, as changing the owner can clear the setgid bit.
     if wrong_owner || wrong_mode {
-        nix::sys::stat::fchmod(dir.as_raw_fd(), Mode::from_bits_truncate(QUEUE_DIR_MODE))
-            .map_err(|err| format_err!("unable to set mode of {QUEUE_DIR} - {err}"))?;
+        nix::sys::stat::fchmod(dir.as_raw_fd(), Mode::from_bits_truncate(QUEUE_DIR_MODE)).map_err(
+            |err| format_err!("unable to set mode of {} - {err}", queue_dir_path.display()),
+        )?;
     }
 
     Ok(())
@@ -635,4 +686,105 @@ pub fn lookup_datastore_notify_settings(
     }
 
     (email, notify, notification_mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("target"));
+            path.push("testout");
+            path.push("server_notifications");
+            path.push(format!("{name}-{}", std::process::id()));
+
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ensure_notification_dirs_creates_and_fixes_queue_dir() {
+        let root = TestDir::new("ensure_creates_and_fixes");
+        let base = root.path().join("notifications");
+        let queue = base.join(QUEUE_DIR_NAME);
+        let uid = Uid::effective();
+        let gid = Gid::effective();
+
+        ensure_notification_dirs(&base, uid, uid, gid).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&queue).unwrap().mode() & 0o7777,
+            0o3770
+        );
+
+        // Relax mode on an existing queue directory and verify it gets restored.
+        nix::sys::stat::fchmodat(
+            None,
+            &queue,
+            Mode::from_bits_truncate(0o700),
+            nix::sys::stat::FchmodatFlags::FollowSymlink,
+        )
+        .unwrap();
+        ensure_notification_dirs(&base, uid, uid, gid).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&queue).unwrap().mode() & 0o7777,
+            0o3770
+        );
+    }
+
+    #[test]
+    fn ensure_notification_dirs_rejects_symlinks() {
+        let root = TestDir::new("ensure_rejects_symlinks");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        nix::sys::stat::fchmodat(
+            None,
+            &outside,
+            Mode::from_bits_truncate(0o700),
+            nix::sys::stat::FchmodatFlags::FollowSymlink,
+        )
+        .unwrap();
+
+        let uid = Uid::effective();
+        let gid = Gid::effective();
+
+        // Symlink at the notification base directory must not be traversed.
+        let base_link = root.path().join("notifications");
+        symlink(&outside, &base_link).unwrap();
+        assert!(ensure_notification_dirs(&base_link, uid, uid, gid).is_err());
+        assert!(!outside.join(QUEUE_DIR_NAME).exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&outside).unwrap().mode() & 0o7777,
+            0o700
+        );
+        std::fs::remove_file(&base_link).unwrap();
+
+        // Symlink at the queue subdirectory must not be followed or modified.
+        std::fs::create_dir(&base_link).unwrap();
+        symlink(&outside, base_link.join(QUEUE_DIR_NAME)).unwrap();
+        assert!(ensure_notification_dirs(&base_link, uid, uid, gid).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&outside).unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
 }
