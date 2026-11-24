@@ -350,11 +350,12 @@ following settings for the management network.
 - *Management VLAN*
 
     Tags the management network with the given *VLAN Tag*, for networks that
-    are only reachable tagged. The host address is then configured on the
-    interface ``vlan<tag>`` on top of the management interface or bond. Valid
-    tags are 2 to 4094. Leave the VLAN setup disabled for an untagged
-    management network, for example, if VLAN 1 is the untagged native VLAN of
-    the switch port.
+    are only reachable tagged. The host address is then configured on a VLAN
+    interface on top of the management interface or bond, for example
+    ``bond0.10`` for tag 10. If that name would be longer than 15 characters,
+    the VLAN interface is named ``vlan10`` instead. Valid tags are 2 to 4094.
+    Leave the VLAN setup disabled for an untagged management network, for
+    example, if VLAN 1 is the untagged native VLAN of the switch port.
 
     The installer proposes the network settings it obtained via DHCP on the
     untagged network. If the management network is only reachable tagged, boot
