@@ -48,7 +48,8 @@ pub(crate) fn check_root_target(rpcenv: &dyn RpcEnvironment, userid: &Userid) ->
     Ok(())
 }
 
-/// Perform first-factor (password) authentication only. Ignore password for the root user.
+/// Perform first-factor (password) authentication only. Reject API tokens, restrict modifications
+/// of `root@pam` to `root@pam`, and skip password confirmation for `root@pam`.
 /// Otherwise check the current user's password.
 ///
 /// This means that user admins need to type in their own password while editing a user, and
@@ -60,11 +61,18 @@ async fn user_update_auth<S: AsRef<str>>(
     password: Option<S>,
     must_exist: bool,
 ) -> Result<(), Error> {
+    let authid: Authid = rpcenv
+        .get_auth_id()
+        .ok_or_else(|| format_err!("no authid available"))?
+        .parse()?;
+
+    if authid.is_token() {
+        http_bail!(FORBIDDEN, "API tokens cannot access this API endpoint");
+    }
+
     check_root_target(rpcenv, userid)?;
 
-    let authid: Authid = rpcenv.get_auth_id().unwrap().parse()?;
-
-    if authid.user() != Userid::root_userid() {
+    if authid != *Authid::root_auth_id() {
         let client_ip = rpcenv.get_client_ip().map(|sa| sa.ip());
         let password = password.ok_or_else(|| http_err!(UNAUTHORIZED, "missing password"))?;
         #[allow(clippy::let_unit_value)]
