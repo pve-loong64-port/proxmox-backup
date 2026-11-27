@@ -258,7 +258,10 @@ pub async fn update_user(
     password: Option<String>,
     delete: Option<Vec<DeletableProperty>>,
     digest: Option<String>,
+    rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<(), Error> {
+    super::check_root_target(rpcenv, &userid)?;
+
     // ignore password here, updating passwords should happen through 'PUT /access/password'
     // TODO: Remove with PBS 4
     let _ = password;
@@ -487,7 +490,10 @@ pub fn generate_token(
     enable: Option<bool>,
     expire: Option<i64>,
     digest: Option<String>,
+    rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<Value, Error> {
+    super::check_root_target(rpcenv, &userid)?;
+
     let _lock = pbs_config::user::lock_config()?;
 
     let (mut config, expected_digest) = pbs_config::user::config()?;
@@ -605,6 +611,8 @@ pub fn update_token(
     digest: Option<String>,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<Value, Error> {
+    super::check_root_target(rpcenv, &userid)?;
+
     let _lock = pbs_config::user::lock_config()?;
 
     let (mut config, expected_digest) = pbs_config::user::config()?;
@@ -699,7 +707,10 @@ pub fn delete_token(
     userid: Userid,
     token_name: Tokenname,
     digest: Option<String>,
+    rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<(), Error> {
+    super::check_root_target(rpcenv, &userid)?;
+
     let _acl_lock = pbs_config::acl::lock_config()?;
     let _user_lock = pbs_config::user::lock_config()?;
 
@@ -816,7 +827,9 @@ pub fn list_tokens(
     },
 )]
 /// Unlock a user's TFA authentication.
-pub fn unlock_tfa(userid: Userid) -> Result<bool, Error> {
+pub fn unlock_tfa(userid: Userid, rpcenv: &mut dyn RpcEnvironment) -> Result<bool, Error> {
+    super::check_root_target(rpcenv, &userid)?;
+
     let _lock = crate::config::tfa::write_lock()?;
 
     let mut config = crate::config::tfa::read()?;

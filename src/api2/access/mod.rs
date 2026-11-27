@@ -35,6 +35,19 @@ pub mod role;
 pub mod tfa;
 pub mod user;
 
+pub(crate) fn check_root_target(rpcenv: &dyn RpcEnvironment, userid: &Userid) -> Result<(), Error> {
+    if userid == Userid::root_userid() {
+        let authid: Authid = rpcenv
+            .get_auth_id()
+            .ok_or_else(|| format_err!("no authid available"))?
+            .parse()?;
+        if authid != *Authid::root_auth_id() {
+            http_bail!(FORBIDDEN, "only 'root@pam' can modify 'root@pam'");
+        }
+    }
+    Ok(())
+}
+
 /// Perform first-factor (password) authentication only. Ignore password for the root user.
 /// Otherwise check the current user's password.
 ///
@@ -47,6 +60,8 @@ async fn user_update_auth<S: AsRef<str>>(
     password: Option<S>,
     must_exist: bool,
 ) -> Result<(), Error> {
+    check_root_target(rpcenv, userid)?;
+
     let authid: Authid = rpcenv.get_auth_id().unwrap().parse()?;
 
     if authid.user() != Userid::root_userid() {
@@ -352,3 +367,29 @@ fn handle_ticket_toggle(
 pub const ROUTER: Router = Router::new()
     .get(&list_subdirs_api_method!(SUBDIRS))
     .subdirs(SUBDIRS);
+
+#[cfg(test)]
+mod test {
+    use pbs_api_types::Userid;
+    use proxmox_router::RpcEnvironment;
+    use proxmox_router::cli::CliEnvironment;
+
+    use super::check_root_target;
+
+    fn env_with_auth(auth_id: &str) -> CliEnvironment {
+        let mut env = CliEnvironment::new();
+        env.set_auth_id(Some(auth_id.to_string()));
+        env
+    }
+
+    #[test]
+    fn root_target_requires_root_user() {
+        let root: Userid = "root@pam".parse().unwrap();
+        let alice: Userid = "alice@pbs".parse().unwrap();
+
+        assert!(check_root_target(&env_with_auth("root@pam"), &root).is_ok());
+        assert!(check_root_target(&env_with_auth("admin@pbs"), &root).is_err());
+        assert!(check_root_target(&env_with_auth("root@pam!tok"), &root).is_err());
+        assert!(check_root_target(&env_with_auth("admin@pbs"), &alice).is_ok());
+    }
+}
