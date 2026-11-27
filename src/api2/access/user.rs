@@ -347,6 +347,10 @@ pub async fn update_user(
 )]
 /// Remove a user from the configuration file.
 pub fn delete_user(userid: Userid, digest: Option<String>) -> Result<(), Error> {
+    if userid == *Userid::root_userid() {
+        bail!("user '{}' cannot be deleted.", userid);
+    }
+
     let _lock = pbs_config::user::lock_config()?;
     let _tfa_lock = crate::config::tfa::write_lock()?;
     let _acl_lock = pbs_config::acl::lock_config()?;
