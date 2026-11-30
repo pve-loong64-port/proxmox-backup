@@ -22,6 +22,12 @@ use pbs_datastore::catalog::{BackupCatalogWriter, CatalogWriter};
 use crate::inject_reused_chunks::InjectChunks;
 use crate::pxar::create::PxarWriters;
 
+/// Called with the archive-relative path of each entry before the archiver processes it.
+///
+/// The entry may still be skipped (for example if it vanished). In `metadata` change detection
+/// mode, a file's contents may be read later, or not at all if reused from the previous snapshot.
+pub type PxarEntryCallback = Box<dyn FnMut(&Path) + Send>;
+
 /// Drop guard that notifies the backup streams when the archiver task ends.
 ///
 /// The streams wait for this notification after their channel closes, so it must still fire if
@@ -85,6 +91,7 @@ impl PxarBackupStream {
         options: crate::pxar::PxarCreateOptions,
         boundaries: Option<mpsc::Sender<InjectChunks>>,
         separate_payload_stream: bool,
+        mut on_entry: Option<PxarEntryCallback>,
     ) -> Result<(Self, Option<Self>), Error> {
         let buffer_size = 256 * 1024;
 
@@ -136,6 +143,9 @@ impl PxarBackupStream {
                 crate::pxar::Flags::DEFAULT,
                 move |path| {
                     debug!("{:?}", path);
+                    if let Some(on_entry) = on_entry.as_mut() {
+                        on_entry(path);
+                    }
                     Ok(())
                 },
                 options,
@@ -177,10 +187,18 @@ impl PxarBackupStream {
         options: crate::pxar::PxarCreateOptions,
         boundaries: Option<mpsc::Sender<InjectChunks>>,
         separate_payload_stream: bool,
+        on_entry: Option<PxarEntryCallback>,
     ) -> Result<(Self, Option<Self>), Error> {
         let dir = nix::dir::Dir::open(dirname, OFlag::O_DIRECTORY, Mode::empty())?;
 
-        Self::new(dir, catalog, options, boundaries, separate_payload_stream)
+        Self::new(
+            dir,
+            catalog,
+            options,
+            boundaries,
+            separate_payload_stream,
+            on_entry,
+        )
     }
 }
 
@@ -261,7 +279,8 @@ mod tests {
                 ..Default::default()
             };
             let (mut stream, _) =
-                PxarBackupStream::open(&testdir, Some(catalog), options, None, false).unwrap();
+                PxarBackupStream::open(&testdir, Some(catalog), options, None, false, None)
+                    .unwrap();
             let mut error = None;
             while let Some(data) = stream.next().await {
                 if let Err(err) = data {
