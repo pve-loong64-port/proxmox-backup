@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll};
 
-use anyhow::Error;
+use anyhow::{Error, format_err};
 use futures::future::{AbortHandle, Abortable};
 use futures::stream::Stream;
 use nix::dir::Dir;
@@ -21,6 +21,41 @@ use pbs_datastore::catalog::{BackupCatalogWriter, CatalogWriter};
 
 use crate::inject_reused_chunks::InjectChunks;
 use crate::pxar::create::PxarWriters;
+
+/// Drop guard that notifies the backup streams when the archiver task ends.
+///
+/// The streams wait for this notification after their channel closes, so it must still fire if
+/// the task panics or is aborted. When `report()` was not called, an error is stored so the
+/// streams fail instead of ending with a truncated archive.
+struct ArchiverFinished {
+    result: Option<Result<(), Error>>,
+    error: Arc<Mutex<Option<Error>>>,
+    notifiers: [Arc<Notify>; 2],
+}
+
+impl ArchiverFinished {
+    fn report(mut self, result: Result<(), Error>) {
+        self.result = Some(result);
+    }
+}
+
+impl Drop for ArchiverFinished {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            Err(if std::thread::panicking() {
+                format_err!("pxar archiver panicked")
+            } else {
+                format_err!("pxar archiver was aborted")
+            })
+        });
+        if let Err(err) = result {
+            *self.error.lock().unwrap() = Some(err);
+        }
+        for notifier in &self.notifiers {
+            notifier.notify_one();
+        }
+    }
+}
 
 /// Stream implementation to encode and upload .pxar archives.
 ///
@@ -82,13 +117,17 @@ impl PxarBackupStream {
             };
 
         let error = Arc::new(Mutex::new(None));
-        let error2 = Arc::clone(&error);
         let stream_notifier = Arc::new(Notify::new());
         let stream_notification_receiver = stream_notifier.clone();
         let payload_stream_notifier = Arc::new(Notify::new());
         let payload_stream_notification_receiver = payload_stream_notifier.clone();
+        let finished = ArchiverFinished {
+            result: None,
+            error: Arc::clone(&error),
+            notifiers: [stream_notifier, payload_stream_notifier],
+        };
         let handler = async move {
-            if let Err(err) = crate::pxar::create_archive(
+            let result = crate::pxar::create_archive(
                 dir,
                 PxarWriters::new(
                     writer,
@@ -103,15 +142,8 @@ impl PxarBackupStream {
                 boundaries,
                 suggested_boundaries_tx,
             )
-            .await
-            {
-                let mut error = error2.lock().unwrap();
-                *error = Some(err);
-            }
-
-            // Notify upload streams that archiver is finished (with or without error)
-            stream_notifier.notify_one();
-            payload_stream_notifier.notify_one();
+            .await;
+            finished.report(result);
         };
 
         let (handle, registration) = AbortHandle::new_pair();
@@ -187,5 +219,60 @@ impl Stream for PxarBackupStream {
                 Poll::Ready(None) // channel closed, no error
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures::StreamExt;
+
+    use pbs_datastore::catalog::CatalogWriter;
+
+    use super::PxarBackupStream;
+    use crate::pxar::{ENCODER_MAX_ENTRIES, PxarCreateOptions};
+
+    #[test]
+    fn archiver_panic_fails_the_stream() {
+        // ./target/ like the other pxar tests, as /tmp may not be writable in build environments
+        let mut testdir = PathBuf::from("./target/testout");
+        testdir.push(std::module_path!());
+        let _ = std::fs::remove_dir_all(&testdir);
+        std::fs::create_dir_all(&testdir).unwrap();
+        std::fs::write(testdir.join("file"), b"data").unwrap();
+
+        // the archiver panics when it adds the file to the poisoned catalog
+        let catalog = Arc::new(Mutex::new(CatalogWriter::new(Vec::new()).unwrap()));
+        let poison = Arc::clone(&catalog);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison the catalog");
+        })
+        .join();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let options = PxarCreateOptions {
+                entries_max: ENCODER_MAX_ENTRIES,
+                ..Default::default()
+            };
+            let (mut stream, _) =
+                PxarBackupStream::open(&testdir, Some(catalog), options, None, false).unwrap();
+            let mut error = None;
+            while let Some(data) = stream.next().await {
+                if let Err(err) = data {
+                    error = Some(err.to_string());
+                }
+            }
+            let _ = result_tx.send(error);
+        });
+        // Timeout and shutdown_background ensure a regression fails instead of hanging the test.
+        let result = result_rx.recv_timeout(Duration::from_secs(60));
+        runtime.shutdown_background();
+        assert_eq!(result, Ok(Some("pxar archiver panicked".to_string())));
     }
 }
